@@ -13,7 +13,10 @@ const expressMocks = vi.hoisted(() => {
     routes.set(path, handler);
     return app;
   });
-  app.post = vi.fn(() => app);
+  app.post = vi.fn((path: string, ...handlers: Handler[]) => {
+    routes.set(`POST ${path}`, handlers[handlers.length - 1]);
+    return app;
+  });
   app.listen = vi.fn((...args: unknown[]) => {
     const callback = args.find((arg): arg is () => void => typeof arg === 'function');
     const port = typeof args[0] === 'number' ? args[0] : 0;
@@ -71,8 +74,10 @@ function mockAuthManager(): AuthManager {
   } as unknown as AuthManager;
 }
 
-function mockRequest(path: string) {
+function mockRequest(path: string, body?: Record<string, unknown>) {
   return {
+    body,
+    method: body ? 'POST' : 'GET',
     secure: false,
     protocol: 'http',
     url: path,
@@ -217,5 +222,68 @@ describe('allowed scope HTTP behavior', () => {
         userFields: undefined,
       })
     );
+  });
+  describe('refresh scopes', () => {
+    let originalFetch: typeof global.fetch;
+    beforeEach(() => {
+      originalFetch = global.fetch;
+    });
+    afterEach(() => {
+      global.fetch = originalFetch;
+    });
+
+    async function refreshSent(options: Record<string, unknown>, body: Record<string, unknown>) {
+      const fetchMock = vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            access_token: 'at',
+            token_type: 'Bearer',
+            scope: 'Mail.Read',
+            expires_in: 3600,
+          }),
+        json: async () => ({
+          access_token: 'at',
+          token_type: 'Bearer',
+          scope: 'Mail.Read',
+          expires_in: 3600,
+        }),
+      });
+      global.fetch = fetchMock as unknown as typeof global.fetch;
+      await startHttpServer(options);
+      const res = mockResponse();
+      await expressMocks.routes.get('POST /token')!(
+        mockRequest('/token', { grant_type: 'refresh_token', refresh_token: 'rt', ...body }),
+        res
+      );
+      expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ access_token: 'at' }));
+      const params = fetchMock.mock.calls.at(-1)![1].body as URLSearchParams;
+      return params.get('scope');
+    }
+
+    it('asks Entra for the ceiling when the client names scopes, as /authorize does', async () => {
+      const scope = await refreshSent(
+        { allowedScopes: 'Mail.Read Files.Read' },
+        { scope: 'Calendars.Read' }
+      );
+      const scopes = scope!.split(' ');
+      expect(scopes).toEqual(
+        expect.arrayContaining(['Mail.Read', 'Files.Read', 'User.Read', 'offline_access'])
+      );
+      expect(scopes).not.toContain('Calendars.Read');
+    });
+
+    it('sends no scope when the client names none', async () => {
+      expect(await refreshSent({ allowedScopes: 'Mail.Read' }, {})).toBeNull();
+    });
+
+    it('keeps the OBO redemption scope under --obo', async () => {
+      process.env.MS365_MCP_CLIENT_SECRET = 'secret';
+      clearSecretsCache();
+      expect(
+        await refreshSent({ allowedScopes: 'Mail.Read', obo: true }, { scope: 'Mail.Read' })
+      ).toBe('test-client-id/access_as_user offline_access');
+    });
   });
 });

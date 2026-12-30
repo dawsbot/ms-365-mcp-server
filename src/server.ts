@@ -458,6 +458,46 @@ class MicrosoftGraphServer {
   }
 
   /**
+   * The scopes sent to Entra for a client's request: at /authorize, and on a
+   * refresh that names scopes. A refresh token is good for every scope the
+   * app has consent for, so a refresh that asks for the current ceiling gets
+   * a token for scopes added since sign-in, without a new sign-in.
+   */
+  private upstreamScopes(clientScope: string | null, clientId: string): string {
+    const explicitAllowedScopes = parseAllowedScopes(this.options.allowedScopes);
+    const clientScopes = (clientScope ?? '').split(/\s+/).filter(Boolean);
+    // Under --obo the token must be for this app, not Graph, or the OBO
+    // exchange cannot use it. So Graph scopes are never derived here, and
+    // the relay scope is added if the client left it out. --allowed-scopes
+    // still narrows the tool surface, nothing more (#697).
+    const baseScopes = this.options.obo
+      ? clientScopes.some((scope) => scope.endsWith('/access_as_user'))
+        ? clientScopes
+        : [`${clientId}/access_as_user`, ...clientScopes]
+      : explicitAllowedScopes !== undefined
+        ? resolveAuthScopes(this.options)
+        : clientScope
+          ? clientScopes
+          : buildScopesFromEndpoints(
+              this.options.orgMode,
+              this.options.enabledTools,
+              this.options.readOnly
+            );
+    // Under --obo the client asks only for this app's own scope
+    // (<clientId>/access_as_user), so the tool-derived Graph scopes never
+    // reach the consent screen and the later OBO exchange for
+    // graph.microsoft.com/.default yields only what the tenant has already
+    // consented to. --extra-scopes / MS365_MCP_EXTRA_SCOPES is the documented
+    // way to add Graph scopes to the token request, so honour it here too:
+    // the user then consents to them at sign-in.
+    const oboExtraScopes = this.options.obo
+      ? (parseAllowedScopes(this.options.extraScopes) ?? [])
+      : [];
+    const scopeSet = new Set([...baseScopes, ...oboExtraScopes, 'User.Read', 'offline_access']);
+    return Array.from(scopeSet).join(' ');
+  }
+
+  /**
    * Under --obo the token Entra issues to the MCP client is for this app
    * itself (`<clientId>/access_as_user`). Personal Microsoft accounts refuse
    * to redeem a code or refresh token for that audience unless the request
@@ -1064,38 +1104,10 @@ class MicrosoftGraphServer {
         //     access to data" consent line that fails in tenants where user
         //     consent for applications is restricted by policy (even when
         //     admin has pre-consented every scope).
-        const explicitAllowedScopes = parseAllowedScopes(this.options.allowedScopes);
-        const clientScope = microsoftAuthUrl.searchParams.get('scope');
-        const clientScopes = (clientScope ?? '').split(/\s+/).filter(Boolean);
-        // Under --obo the token must be for this app, not Graph, or the OBO
-        // exchange cannot use it. So Graph scopes are never derived here, and
-        // the relay scope is added if the client left it out. --allowed-scopes
-        // still narrows the tool surface, nothing more (#697).
-        const baseScopes = this.options.obo
-          ? clientScopes.some((scope) => scope.endsWith('/access_as_user'))
-            ? clientScopes
-            : [`${clientId}/access_as_user`, ...clientScopes]
-          : explicitAllowedScopes !== undefined
-            ? resolveAuthScopes(this.options)
-            : clientScope
-              ? clientScopes
-              : buildScopesFromEndpoints(
-                  this.options.orgMode,
-                  this.options.enabledTools,
-                  this.options.readOnly
-                );
-        // Under --obo the client asks only for this app's own scope
-        // (<clientId>/access_as_user), so the tool-derived Graph scopes never
-        // reach the consent screen and the later OBO exchange for
-        // graph.microsoft.com/.default yields only what the tenant has already
-        // consented to. --extra-scopes / MS365_MCP_EXTRA_SCOPES is the documented
-        // way to add Graph scopes to the token request, so honour it here too:
-        // the user then consents to them at sign-in.
-        const oboExtraScopes = this.options.obo
-          ? (parseAllowedScopes(this.options.extraScopes) ?? [])
-          : [];
-        const scopeSet = new Set([...baseScopes, ...oboExtraScopes, 'User.Read', 'offline_access']);
-        microsoftAuthUrl.searchParams.set('scope', Array.from(scopeSet).join(' '));
+        microsoftAuthUrl.searchParams.set(
+          'scope',
+          this.upstreamScopes(microsoftAuthUrl.searchParams.get('scope'), clientId)
+        );
 
         // Redirect to Microsoft's authorization page
         res.redirect(microsoftAuthUrl.toString());
@@ -1231,7 +1243,11 @@ class MicrosoftGraphServer {
               clientSecret,
               tenantId,
               this.secrets!.cloudType,
-              this.oboRedemptionScope()
+              // A client that names scopes gets them, within the ceiling, as at
+              // /authorize. Under --obo the token is for this app, as before.
+              typeof body.scope === 'string' && body.scope.trim() && !this.options.obo
+                ? this.upstreamScopes(body.scope, clientId)
+                : this.oboRedemptionScope()
             );
             res.json(result);
           } else {
